@@ -8,7 +8,8 @@ flag to the ESP32 over USB serial: OFF, GREEN, YELLOW, BLUE, RED, SC, CHEQ.
 Usage:
     python3 lmu_flags.py                     # run the bridge
     python3 lmu_flags.py --port /dev/ttyACM1 # other serial port
-    python3 lmu_flags.py --dump              # print raw API values, no serial
+    python3 lmu_flags.py --dump              # print raw API values on change, no serial
+    python3 lmu_flags.py --log ''            # don't write lmu_flags.log
 
 Needs: pyserial  (CachyOS: sudo pacman -S python-pyserial)
 
@@ -113,58 +114,94 @@ def local_yellow(sector_flag):
     return any(f in YELLOW_SECTOR_VALUES or str(f).upper() in YELLOW_SECTOR_VALUES for f in flags)
 
 
-def decide_flag():
+def read_game():
+    """Reads the API once. Returns (flag, raw) where raw holds the values used."""
     info = api_get("/rest/watch/sessionInfo")
     if not isinstance(info, dict):
-        return "OFF"  # game not running or not in a session
+        return "OFF", None  # game not running or not in a session
 
-    phase = classify_phase(info.get("gamePhase"))
+    player = find_player(api_get("/rest/watch/standings")) or {}
+    raw = {
+        "gamePhase": info.get("gamePhase"),
+        "yellowFlagState": info.get("yellowFlagState"),
+        "sectorFlag": info.get("sectorFlag"),
+        "player.flag": player.get("flag"),
+        "player.underYellow": player.get("underYellow"),
+        "player.sector": player.get("sector"),
+        "player.finishStatus": player.get("finishStatus"),
+    }
+
+    phase = classify_phase(raw["gamePhase"])
     if phase == "red":
-        return "RED"
-    if phase == "fcy" or fcy_active(info.get("yellowFlagState")):
-        return "SC"
+        return "RED", raw
+    if phase == "fcy" or fcy_active(raw["yellowFlagState"]):
+        return "SC", raw
     if phase == "over":
-        return "CHEQ"
+        return "CHEQ", raw
     if phase == "pre":
-        return "OFF"
+        return "OFF", raw
 
-    player = find_player(api_get("/rest/watch/standings"))
-    if player:
-        flag = player.get("flag")
-        if flag in BLUE_FLAG_VALUES or str(flag).upper() in BLUE_FLAG_VALUES:
-            return "BLUE"
+    flag = raw["player.flag"]
+    if flag in BLUE_FLAG_VALUES or str(flag).upper() in BLUE_FLAG_VALUES:
+        return "BLUE", raw
 
-    if local_yellow(info.get("sectorFlag")):
-        return "YELLOW"
+    if local_yellow(raw["sectorFlag"]) or raw["player.underYellow"] is True:
+        return "YELLOW", raw
 
-    return "GREEN"
+    return "GREEN", raw
+
+
+# Flags after which "track clear" (green) is shown
+CLEARS_TO_GREEN = {"YELLOW", "SC", "RED"}
+
+
+class DisplayState:
+    """Turns the raw game flag into what the panel should show.
+
+    Green is only shown when a yellow / SC / red ends, or when the
+    session goes green from a dark panel (race start). After a blue
+    flag the panel just goes dark, like a marshal lowering the flag.
+    """
+
+    def __init__(self):
+        self.prev_raw = "OFF"
+        self.prev_display = "OFF"
+
+    def update(self, raw_flag):
+        if raw_flag != "GREEN":
+            display = raw_flag
+        elif self.prev_display in CLEARS_TO_GREEN or self.prev_display == "GREEN":
+            display = "GREEN"
+        elif self.prev_display == "OFF" and self.prev_raw == "OFF":
+            display = "GREEN"  # session start
+        else:
+            display = "OFF"
+        self.prev_raw = raw_flag
+        self.prev_display = display
+        return display
+
+
+def log_raw(logfile, raw, flag):
+    line = time.strftime("%H:%M:%S") + " " + json.dumps(raw) + " -> " + flag
+    if logfile:
+        with open(logfile, "a") as f:
+            f.write(line + "\n")
+    return line
 
 
 def dump_loop():
-    print("Dumping LMU values every second (Ctrl+C to stop)\n")
-    first = True
+    print("Printing LMU values whenever they change (Ctrl+C to stop)\n")
+    last = None
     while True:
-        info = api_get("/rest/watch/sessionInfo")
-        if info is None:
-            print("API not reachable - is LMU running and in a session?")
-        else:
-            if first:
-                print("sessionInfo keys:", ", ".join(info.keys()) if isinstance(info, dict) else type(info))
-            player = find_player(api_get("/rest/watch/standings"))
-            if first and player:
-                print("player keys:", ", ".join(player.keys()))
-            first = False
-            line = {
-                "gamePhase": info.get("gamePhase") if isinstance(info, dict) else None,
-                "yellowFlagState": info.get("yellowFlagState") if isinstance(info, dict) else None,
-                "sectorFlag": info.get("sectorFlag") if isinstance(info, dict) else None,
-            }
-            if player:
-                line["player.flag"] = player.get("flag")
-                line["player.underYellow"] = player.get("underYellow")
-                line["player.sector"] = player.get("sector")
-            print(json.dumps(line), "->", decide_flag())
-        time.sleep(1)
+        flag, raw = read_game()
+        if raw is None:
+            if last != "unreachable":
+                print("API not reachable - is LMU running and in a session?")
+                last = "unreachable"
+        elif raw != last:
+            print(log_raw(None, raw, flag))
+            last = raw
+        time.sleep(0.25)
 
 
 def open_serial(port):
@@ -180,10 +217,14 @@ def open_serial(port):
     return ser
 
 
-def bridge_loop(port):
+def bridge_loop(port, logfile):
     ser = None
-    last_flag = None
+    state = DisplayState()
+    last_display = None
+    last_raw = None
     print(f"Bridge running, sending to {port} (Ctrl+C to stop)")
+    if logfile:
+        print(f"Logging raw game values to {logfile}")
     while True:
         if ser is None:
             try:
@@ -194,13 +235,18 @@ def bridge_loop(port):
                 time.sleep(3)
                 continue
 
-        flag = decide_flag()
-        if flag != last_flag:
-            print(time.strftime("%H:%M:%S"), flag)
-            last_flag = flag
+        game_flag, raw = read_game()
+        display = state.update(game_flag)
+
+        if raw is not None and raw != last_raw:
+            log_raw(logfile, raw, game_flag)
+            last_raw = raw
+        if display != last_display:
+            print(time.strftime("%H:%M:%S"), display)
+            last_display = display
 
         try:
-            ser.write((flag + "\n").encode())
+            ser.write((display + "\n").encode())
         except Exception as e:
             print(f"Serial error: {e} - reconnecting")
             try:
@@ -216,6 +262,8 @@ def main():
     parser = argparse.ArgumentParser(description="LMU flag display bridge")
     parser.add_argument("--port", default="/dev/ttyACM0", help="serial port of the ESP32")
     parser.add_argument("--dump", action="store_true", help="print raw API values instead of sending")
+    parser.add_argument("--log", default="lmu_flags.log",
+                        help="file for raw game values while bridging ('' to disable)")
     args = parser.parse_args()
 
     try:
@@ -224,7 +272,7 @@ def main():
         else:
             if serial is None:
                 sys.exit("pyserial is missing: sudo pacman -S python-pyserial")
-            bridge_loop(args.port)
+            bridge_loop(args.port, args.log or None)
     except KeyboardInterrupt:
         print("\nStopped")
 
