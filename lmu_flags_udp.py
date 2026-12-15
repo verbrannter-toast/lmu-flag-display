@@ -5,14 +5,15 @@ Le Mans Ultimate -> ESP32-C3 flag display bridge, using the lmu-socket plugin.
 The plugin (LeMansUltimateTelemetryPlugin.dll) sends LMU's raw scoring data
 as JSON over UDP to 127.0.0.1:5000. This script listens there, decides the
 flag and sends it to the ESP32 over USB serial:
-OFF, GREEN, YELLOW, BLUE, RED, SC, CHEQ.
+OFF, GREEN, YELLOW, BLUE, BLUE_SOLID, RED, SC, CHEQ.
 
 Usage:
     python3 lmu_flags_udp.py                     # run the bridge
     python3 lmu_flags_udp.py --port /dev/ttyACM1 # other serial port
     python3 lmu_flags_udp.py --dump              # print flag values on change, no serial
+    python3 lmu_flags_udp.py --blue-blink        # flashing blue flag instead of solid
 
-Needs: pyserial  (sudo pacman -S python-pyserial on Arch based systems)
+Needs: pyserial  (CachyOS: sudo pacman -S python-pyserial)
 Only one program can listen on UDP 5000 unless the plugin has broadcast=1.
 """
 
@@ -42,8 +43,12 @@ YELLOW_INCLUDE_NEXT_SECTOR = True
 # to the line, and for CHEQ_SHOW_AFTER seconds after you cross it
 CHEQ_APPROACH_DIST = 300   # metres before the line
 CHEQ_SHOW_AFTER = 15       # seconds
+# Blue flag: solid (like the in-car light) or flashing (like trackside panels).
+# Can also be switched on with --blue-blink
+BLUE_BLINK = False
 # ------------------------------------------------------------------------
 
+# mGamePhase (rFactor 2 API)
 PHASE_PRE_RACE = {0, 1, 2, 3, 4}  # before session .. countdown
 PHASE_FCY = {6}                   # full course yellow / safety car
 PHASE_STOPPED = {7}               # red flag
@@ -278,6 +283,8 @@ def run(port, dump, logfile):
         next_send = time.monotonic() + SEND_INTERVAL
 
         display = state.update(flag)
+        if display == "BLUE" and not BLUE_BLINK:
+            display = "BLUE_SOLID"
         if display != last_display:
             print(time.strftime("%H:%M:%S"), display)
             last_display = display
@@ -307,7 +314,10 @@ def main():
     parser.add_argument("--dump", action="store_true", help="print flag values on change, no serial")
     parser.add_argument("--log", default="lmu_flags.log",
                         help="file for raw flag values while bridging ('' to disable)")
+    parser.add_argument("--blue-blink", action="store_true", help="flash the blue flag instead of solid")
     args = parser.parse_args()
+    global BLUE_BLINK
+    BLUE_BLINK = BLUE_BLINK or args.blue_blink
 
     if not args.dump and serial is None:
         sys.exit("pyserial is missing: sudo pacman -S python-pyserial")

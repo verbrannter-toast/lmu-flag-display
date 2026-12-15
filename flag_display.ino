@@ -2,7 +2,7 @@
 // Library: FastLED
 //
 // Listens on USB serial (115200) for one command per line:
-//   OFF, GREEN, YELLOW, BLUE, RED, SC, CHEQ
+//   OFF, GREEN, YELLOW, BLUE, BLUE_SOLID, RED, SC, CHEQ
 // The PC script resends the current state a few times per second.
 // If nothing arrives for TIMEOUT_MS, the display turns off.
 //
@@ -32,7 +32,7 @@ CRGB leds[NUM_LEDS];
 
 const CRGB COL_YELLOW = CRGB(255, 180, 0);
 
-enum Mode { M_OFF, M_GREEN, M_YELLOW, M_BLUE, M_RED, M_SC, M_CHEQ };
+enum Mode { M_OFF, M_GREEN, M_YELLOW, M_BLUE, M_BLUE_SOLID, M_RED, M_SC, M_CHEQ };
 
 Mode mode = M_OFF;
 unsigned long modeSince = 0;
@@ -41,12 +41,12 @@ String lineBuf;
 
 const char* SC_BITMAP[HEIGHT] = {
   "........",
-  ".###.###",
-  ".#...#..",
-  ".###.#..",
-  "...#.#..",
-  ".###.###",
-  "........",
+  "###..###",
+  "#....#..",
+  "###..#..",
+  "..#..#..",
+  "..#..#..",
+  "###..###",
   "........"
 };
 
@@ -91,6 +91,7 @@ bool parseMode(const String& cmd, Mode& out) {
   if (cmd == "GREEN")  { out = M_GREEN;  return true; }
   if (cmd == "YELLOW") { out = M_YELLOW; return true; }
   if (cmd == "BLUE")   { out = M_BLUE;   return true; }
+  if (cmd == "BLUE_SOLID") { out = M_BLUE_SOLID; return true; }
   if (cmd == "RED")    { out = M_RED;    return true; }
   if (cmd == "SC")     { out = M_SC;     return true; }
   if (cmd == "CHEQ")   { out = M_CHEQ;   return true; }
@@ -151,6 +152,9 @@ void render() {
       } else {
         fillAll(CRGB::Black);
       }
+      break;
+    case M_BLUE_SOLID:
+      fillAll(CRGB::Blue);
       break;
     case M_RED:
       fillAll(CRGB::Red);
