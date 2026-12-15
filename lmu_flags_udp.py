@@ -41,7 +41,7 @@ BLUE_FLAG_VALUE = 6     # per-car mFlag: 0 = green, 6 = blue (rFactor 2 API)
 YELLOW_INCLUDE_NEXT_SECTOR = True
 # Chequered flag: shown once the session is over and you are this close
 # to the line, and for CHEQ_SHOW_AFTER seconds after you cross it
-CHEQ_APPROACH_DIST = 300   # metres before the line
+CHEQ_APPROACH_DIST = 100   # metres before the line
 CHEQ_SHOW_AFTER = 15       # seconds
 # Blue flag: solid (like the in-car light) or flashing (like trackside panels).
 # Can also be switched on with --blue-blink
