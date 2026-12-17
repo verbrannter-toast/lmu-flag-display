@@ -98,11 +98,15 @@ python3 lmu_flags_udp.py
 |---|---|
 | `--port /dev/ttyACM1` | other serial port (default `/dev/ttyACM0`) |
 | `--blue-blink` | flashing blue flag instead of solid |
+| `--split` | show yellow and blue at the same time on a split display |
+| `--yellow-mode sector` | show a yellow whenever your sector is yellow, like the game's HUD (default `ahead`) |
 | `--dump` | print the raw flag values whenever they change, without the ESP32 |
 | `--log ''` | don't write `lmu_flags.log` |
  
 More settings are at the top of the script, e.g. `CHEQ_APPROACH_DIST` (how far before
-the line the chequered flag appears) and `YELLOW_INCLUDE_NEXT_SECTOR`.
+the line the chequered flag appears) and `YELLOW_LOOKAHEAD` (how far ahead a yellow counts).
+Whether the split display uses left/right or top/bottom halves is set in the firmware
+(`SPLIT_TOP_BOTTOM`).
 
 ## Automatic launch alongside LMU
 

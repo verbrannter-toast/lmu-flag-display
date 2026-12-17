@@ -5,13 +5,15 @@ Le Mans Ultimate -> ESP32-C3 flag display bridge, using the lmu-socket plugin.
 The plugin (LeMansUltimateTelemetryPlugin.dll) sends LMU's raw scoring data
 as JSON over UDP to 127.0.0.1:5000. This script listens there, decides the
 flag and sends it to the ESP32 over USB serial:
-OFF, GREEN, YELLOW, BLUE, BLUE_SOLID, RED, SC, CHEQ.
+OFF, GREEN, YELLOW, BLUE, BLUE_SOLID, RED, SC, CHEQ,
+or two flags at once such as YELLOW+BLUE_SOLID (split display).
 
 Usage:
     python3 lmu_flags_udp.py                     # run the bridge
     python3 lmu_flags_udp.py --port /dev/ttyACM1 # other serial port
     python3 lmu_flags_udp.py --dump              # print flag values on change, no serial
     python3 lmu_flags_udp.py --blue-blink        # flashing blue flag instead of solid
+    python3 lmu_flags_udp.py --split             # yellow and blue at once: split display
 
 Needs: pyserial  (CachyOS: sudo pacman -S python-pyserial)
 Only one program can listen on UDP 5000 unless the plugin has broadcast=1.
@@ -33,15 +35,22 @@ SEND_INTERVAL = 0.25   # seconds between serial updates
 DATA_TIMEOUT = 3.0     # no scoring for this long -> OFF
 
 # --- Values to verify with --dump ---------------------------------------
-# mSectorFlag entry that means "local yellow in this sector".
-# Clean running showed 11 in the plugin's example data; 1 is the guess for yellow.
+# mSectorFlag entry that means "local yellow in this sector" (11 = clear)
 YELLOW_SECTOR_VALUES = {1}
 BLUE_FLAG_VALUE = 6     # per-car mFlag: 0 = green, 6 = blue (rFactor 2 API)
-# Also show a yellow for the sector after the one you're in
-YELLOW_INCLUDE_NEXT_SECTOR = True
+# Yellow flags:
+#   "ahead"  = only when the car causing it is ahead of you (default)
+#   "sector" = whenever your current sector is yellow, like the game's HUD
+# Both only react to yellows the game itself has set.
+YELLOW_MODE = "ahead"
+YELLOW_LOOKAHEAD = 1000    # metres ahead of you that matter ("ahead" mode)
+SLOW_SPEED = 10.0          # m/s: a car slower than this in a yellow sector is the cause
+# Yellow and blue at the same time: split the display in two (--split)
+# instead of showing only the yellow
+SPLIT_FLAGS = True
 # Chequered flag: shown once the session is over and you are this close
 # to the line, and for CHEQ_SHOW_AFTER seconds after you cross it
-CHEQ_APPROACH_DIST = 100   # metres before the line
+CHEQ_APPROACH_DIST = 300   # metres before the line
 CHEQ_SHOW_AFTER = 15       # seconds
 # Blue flag: solid (like the in-car light) or flashing (like trackside panels).
 # Can also be switched on with --blue-blink
@@ -121,7 +130,64 @@ def chequered_now(info, player):
     return track_len - lap_dist <= CHEQ_APPROACH_DIST
 
 
-def decide(info, player):
+def car_speed(car):
+    vel = car.get("mLocalVel")
+    try:
+        if isinstance(vel, list):
+            return sum(float(x) ** 2 for x in vel) ** 0.5
+        if isinstance(vel, dict):
+            return sum(float(vel.get(k, 0)) ** 2 for k in ("x", "y", "z")) ** 0.5
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def yellow_for_player(info, player, vehicles):
+    """Returns a short description of the yellow that applies to you, or None."""
+    if player.get("mUnderYellow") is True:
+        return "player under yellow"
+    sector = SECTOR_NUMBER.get(player.get("mSector"))
+    if not sector:
+        return None
+    yellow_sectors = {s for s in (1, 2, 3) if sector_flag(info, s) in YELLOW_SECTOR_VALUES}
+    if not yellow_sectors:
+        return None
+
+    if YELLOW_MODE == "sector":
+        return f"sector {sector}" if sector in yellow_sectors else None
+
+    # "ahead": find the slow car in a yellow sector and check it is in front of you
+    track_len = info.get("mLapDist")
+    player_dist = player.get("mLapDist")
+    if not isinstance(player_dist, (int, float)):
+        return None
+    cause_in_my_sector = False
+    for car in vehicles:
+        if car is player or car.get("mIsPlayer") is True:
+            continue
+        car_sector = SECTOR_NUMBER.get(car.get("mSector"))
+        if car_sector not in yellow_sectors:
+            continue
+        if car.get("mInPits") is True or car.get("mInGarageStall") is True:
+            continue
+        speed = car_speed(car)
+        car_dist = car.get("mLapDist")
+        if speed is None or speed >= SLOW_SPEED or not isinstance(car_dist, (int, float)):
+            continue
+        if car_sector == sector:
+            cause_in_my_sector = True
+        ahead = car_dist - player_dist
+        if isinstance(track_len, (int, float)) and track_len > 0:
+            ahead %= track_len
+        if 0 <= ahead <= YELLOW_LOOKAHEAD:
+            return f"{car.get('mDriverName')} {speed:.0f} m/s, {ahead:.0f} m ahead (sector {car_sector})"
+    # Your sector is yellow but no slow car was found in it: show it to be safe
+    if sector in yellow_sectors and not cause_in_my_sector:
+        return f"sector {sector}, cause not found"
+    return None
+
+
+def decide(info, player, vehicles=()):
     """Returns (flag, details) for one scoring update."""
     phase = info.get("mGamePhase")
     yellow_state = info.get("mYellowFlagState", 0)
@@ -145,7 +211,8 @@ def decide(info, player):
             return "CHEQ", details
         if player is not None and player.get("mFinishStatus") == 1:
             return "OFF", details  # cool-down lap
-        # otherwise: last lap still running, normal flags below
+        # otherwise: last lap still running, normal flags below.
+        # The game reuses the sector flags at the end of a session, so no yellows here.
     if phase in PHASE_PRE_RACE:
         return "OFF", details
 
@@ -160,22 +227,20 @@ def decide(info, player):
         "player.mIndividualPhase": player.get("mIndividualPhase"),
     })
 
+    flags = []
+    if phase not in PHASE_OVER:
+        cause = yellow_for_player(info, player, vehicles)
+        if cause:
+            details["yellow"] = cause
+            flags.append("YELLOW")
     if player.get("mFlag") == BLUE_FLAG_VALUE:
-        return "BLUE", details
+        flags.append("BLUE")
 
-    if player.get("mUnderYellow") is True:
-        return "YELLOW", details
-
-    if sector:
-        check = [sector]
-        if YELLOW_INCLUDE_NEXT_SECTOR:
-            check.append(sector % 3 + 1)
-        for s in check:
-            if sector_flag(info, s) in YELLOW_SECTOR_VALUES:
-                details["yellowSector"] = s
-                return "YELLOW", details
-
-    return "GREEN", details
+    if not flags:
+        return "GREEN", details
+    if len(flags) == 2 and SPLIT_FLAGS:
+        return "YELLOW+BLUE", details
+    return flags[0], details  # yellow wins over blue
 
 
 # Flags after which "track clear" (green) is shown
@@ -195,7 +260,7 @@ class DisplayState:
             return self.prev_display
         if raw_flag != "GREEN":
             display = raw_flag
-        elif self.prev_display in CLEARS_TO_GREEN or self.prev_display == "GREEN":
+        elif any(p in CLEARS_TO_GREEN for p in self.prev_display.split("+")) or self.prev_display == "GREEN":
             display = "GREEN"
         elif self.prev_display == "OFF" and self.prev_raw == "OFF":
             display = "GREEN"  # session start
@@ -235,7 +300,7 @@ def receive_flags(sock, assembler, last):
         update = assembler.feed(packet)
         if update:
             info, vehicles = update
-            flag, details = decide(info, find_player(vehicles))
+            flag, details = decide(info, find_player(vehicles), vehicles)
             result = (flag, details, time.monotonic())
 
 
@@ -283,8 +348,8 @@ def run(port, dump, logfile):
         next_send = time.monotonic() + SEND_INTERVAL
 
         display = state.update(flag)
-        if display == "BLUE" and not BLUE_BLINK:
-            display = "BLUE_SOLID"
+        if not BLUE_BLINK:
+            display = "+".join("BLUE_SOLID" if p == "BLUE" else p for p in display.split("+"))
         if display != last_display:
             print(time.strftime("%H:%M:%S"), display)
             last_display = display
@@ -315,9 +380,13 @@ def main():
     parser.add_argument("--log", default="lmu_flags.log",
                         help="file for raw flag values while bridging ('' to disable)")
     parser.add_argument("--blue-blink", action="store_true", help="flash the blue flag instead of solid")
+    parser.add_argument("--split", action="store_true", help="show yellow and blue at once on a split display")
+    parser.add_argument("--yellow-mode", choices=("ahead", "sector"), help="which yellows to show")
     args = parser.parse_args()
-    global BLUE_BLINK
+    global BLUE_BLINK, SPLIT_FLAGS, YELLOW_MODE
     BLUE_BLINK = BLUE_BLINK or args.blue_blink
+    SPLIT_FLAGS = SPLIT_FLAGS or args.split
+    YELLOW_MODE = args.yellow_mode or YELLOW_MODE
 
     if not args.dump and serial is None:
         sys.exit("pyserial is missing: sudo pacman -S python-pyserial")
