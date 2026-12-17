@@ -28,7 +28,6 @@
 #define SPLIT_TOP_BOTTOM false   // false: left | right halves, true: top / bottom
 
 #define BLINK_MS         400     // blink speed for waved flags
-#define GREEN_SHOW_MS    3000    // green is shown briefly, then the panel goes dark
 #define TIMEOUT_MS       5000    // no command for this long -> OFF
 // -------------------------------
 
@@ -82,7 +81,7 @@ bool isPattern(Mode m) {
 }
 
 void setModes(Mode a, Mode b) {
-  // Only restart the timer on a real change, so green shows once per change
+  // Only restart the timer on a real change, so blinking stays smooth
   if (a != modeA || b != modeB) {
     modeA = a;
     modeB = b;
@@ -126,7 +125,7 @@ void readSerial() {
 CRGB flagColor(Mode m, unsigned long t) {
   bool blinkOn = (t / BLINK_MS) % 2 == 0;
   switch (m) {
-    case M_GREEN:      return (t < GREEN_SHOW_MS) ? CRGB(CRGB::Green) : CRGB(CRGB::Black);
+    case M_GREEN:      return CRGB::Green;  // the PC script decides how long
     case M_YELLOW:     return blinkOn ? COL_YELLOW : CRGB(CRGB::Black);
     case M_BLUE:       return blinkOn ? CRGB(CRGB::Blue) : CRGB(CRGB::Black);
     case M_BLUE_SOLID: return CRGB::Blue;
