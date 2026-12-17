@@ -47,7 +47,10 @@ YELLOW_LOOKAHEAD = 1000    # metres ahead of you that matter ("ahead" mode)
 SLOW_SPEED = 10.0          # m/s: a car slower than this in a yellow sector is the cause
 # Yellow and blue at the same time: split the display in two (--split)
 # instead of showing only the yellow
-SPLIT_FLAGS = True
+SPLIT_FLAGS = False
+# Green after a yellow, SC or red ends (seconds). After a race start, green stays
+# on until you leave sector 1, like the in-car display.
+GREEN_SHOW = 3
 # Chequered flag: shown once the session is over and you are this close
 # to the line, and for CHEQ_SHOW_AFTER seconds after you cross it
 CHEQ_APPROACH_DIST = 300   # metres before the line
@@ -58,7 +61,8 @@ BLUE_BLINK = False
 # ------------------------------------------------------------------------
 
 # mGamePhase (rFactor 2 API)
-PHASE_PRE_RACE = {0, 1, 2, 3, 4}  # before session .. countdown
+PHASE_PRE_RACE = {0, 1, 2, 4}     # before session, recon, grid walk, countdown
+PHASE_FORMATION = {3}             # formation lap: the in-car display shows SC
 PHASE_FCY = {6}                   # full course yellow / safety car
 PHASE_STOPPED = {7}               # red flag
 PHASE_OVER = {8}                  # session over
@@ -156,35 +160,63 @@ def yellow_for_player(info, player, vehicles):
     if YELLOW_MODE == "sector":
         return f"sector {sector}" if sector in yellow_sectors else None
 
-    # "ahead": find the slow car in a yellow sector and check it is in front of you
+    # "ahead": in each yellow sector the slowest car is the cause (this can be you).
+    # Show the yellow if that car is you or within YELLOW_LOOKAHEAD ahead of you.
     track_len = info.get("mLapDist")
     player_dist = player.get("mLapDist")
     if not isinstance(player_dist, (int, float)):
         return None
-    cause_in_my_sector = False
+    causes = {}
     for car in vehicles:
-        if car is player or car.get("mIsPlayer") is True:
-            continue
         car_sector = SECTOR_NUMBER.get(car.get("mSector"))
         if car_sector not in yellow_sectors:
             continue
         if car.get("mInPits") is True or car.get("mInGarageStall") is True:
             continue
         speed = car_speed(car)
-        car_dist = car.get("mLapDist")
-        if speed is None or speed >= SLOW_SPEED or not isinstance(car_dist, (int, float)):
+        if speed is None or speed >= SLOW_SPEED or not isinstance(car.get("mLapDist"), (int, float)):
             continue
-        if car_sector == sector:
-            cause_in_my_sector = True
-        ahead = car_dist - player_dist
+        if car_sector not in causes or speed < causes[car_sector][1]:
+            causes[car_sector] = (car, speed)
+
+    for car_sector, (car, speed) in causes.items():
+        if car is player or car.get("mIsPlayer") is True:
+            return f"you are the cause (sector {car_sector})"
+        ahead = car["mLapDist"] - player_dist
         if isinstance(track_len, (int, float)) and track_len > 0:
             ahead %= track_len
         if 0 <= ahead <= YELLOW_LOOKAHEAD:
             return f"{car.get('mDriverName')} {speed:.0f} m/s, {ahead:.0f} m ahead (sector {car_sector})"
     # Your sector is yellow but no slow car was found in it: show it to be safe
-    if sector in yellow_sectors and not cause_in_my_sector:
+    if sector in yellow_sectors and sector not in causes:
         return f"sector {sector}, cause not found"
     return None
+
+
+class StartTracker:
+    """Follows your own car's phase, so multi-class starts work:
+    formation until your class gets the green, then green until you leave sector 1."""
+
+    def __init__(self):
+        self.formation = False
+        self.start_green = False
+
+    def update(self, info, player):
+        indiv = player.get("mIndividualPhase") if player else None
+        sector = SECTOR_NUMBER.get(player.get("mSector")) if player else None
+        is_race = info.get("mSession", 0) >= 10
+        if indiv in PHASE_FORMATION or info.get("mGamePhase") in PHASE_FORMATION:
+            self.formation = True
+        elif indiv == 5 and self.formation:
+            self.formation = False
+            self.start_green = is_race
+        elif indiv is not None and indiv not in (5, 9):
+            self.formation = False
+        if self.start_green and (sector != 1 or indiv != 5):
+            self.start_green = False
+
+
+start_tracker = StartTracker()
 
 
 def decide(info, player, vehicles=()):
@@ -196,6 +228,11 @@ def decide(info, player, vehicles=()):
         "yellowFlagState": yellow_state,
         "sectorFlag": info.get("mSectorFlag"),
     }
+
+    start_tracker.update(info, player)
+    if player is not None:
+        details["player.mIndividualPhase"] = player.get("mIndividualPhase")
+    details["session"] = info.get("mSession")
 
     if phase in PHASE_PAUSED:
         return "HOLD", details
@@ -215,6 +252,8 @@ def decide(info, player, vehicles=()):
         # The game reuses the sector flags at the end of a session, so no yellows here.
     if phase in PHASE_PRE_RACE:
         return "OFF", details
+    if start_tracker.formation:
+        return "SC", details  # your class is still on the formation lap
 
     if player is None:
         return "GREEN", details
@@ -237,7 +276,7 @@ def decide(info, player, vehicles=()):
         flags.append("BLUE")
 
     if not flags:
-        return "GREEN", details
+        return ("START_GREEN" if start_tracker.start_green else "GREEN"), details
     if len(flags) == 2 and SPLIT_FLAGS:
         return "YELLOW+BLUE", details
     return flags[0], details  # yellow wins over blue
@@ -248,24 +287,29 @@ CLEARS_TO_GREEN = {"YELLOW", "SC", "RED"}
 
 
 class DisplayState:
-    """Green only after a yellow / SC / red, or at session start.
-    After a blue flag the panel just goes dark."""
+    """Turns the game flag into what the panel shows.
+    Green: GREEN_SHOW seconds after a yellow / SC / red ends or a session goes green,
+    and during START_GREEN (race start, first sector). After a blue flag: dark."""
 
     def __init__(self):
         self.prev_raw = "OFF"
         self.prev_display = "OFF"
+        self.green_until = 0.0
 
     def update(self, raw_flag):
+        now = time.monotonic()
         if raw_flag == "HOLD":
             return self.prev_display
-        if raw_flag != "GREEN":
-            display = raw_flag
-        elif any(p in CLEARS_TO_GREEN for p in self.prev_display.split("+")) or self.prev_display == "GREEN":
+        if raw_flag == "START_GREEN":
             display = "GREEN"
-        elif self.prev_display == "OFF" and self.prev_raw == "OFF":
-            display = "GREEN"  # session start
+        elif raw_flag == "GREEN":
+            cleared = any(p in CLEARS_TO_GREEN for p in self.prev_display.split("+"))
+            session_start = self.prev_display == "OFF" and self.prev_raw == "OFF"
+            if cleared or session_start:
+                self.green_until = now + GREEN_SHOW
+            display = "GREEN" if now < self.green_until else "OFF"
         else:
-            display = "OFF"
+            display = raw_flag
         self.prev_raw = raw_flag
         self.prev_display = display
         return display
