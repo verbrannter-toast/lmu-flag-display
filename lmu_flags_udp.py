@@ -38,11 +38,15 @@ DATA_TIMEOUT = 3.0     # no scoring for this long -> OFF
 # mSectorFlag entry that means "local yellow in this sector" (11 = clear)
 YELLOW_SECTOR_VALUES = {1}
 BLUE_FLAG_VALUE = 6     # per-car mFlag: 0 = green, 6 = blue (rFactor 2 API)
-# Yellow flags:
-#   "ahead"  = only when the car causing it is ahead of you (default)
-#   "sector" = whenever your current sector is yellow, like the game's HUD
-# Both only react to yellows the game itself has set.
-YELLOW_MODE = "ahead"
+# Yellow flags (only yellows the game itself has set):
+#   "sector" = your current sector's game flag is yellow, or the game marks you
+#              as under yellow (default: follows the game's own flags, like the in-car display)
+#   "ahead"  = guesses the car causing it and only shows it if that car is you or ahead
+#              of you (older behaviour, use --yellow-mode ahead)
+#   "near"   = your sector is yellow AND the slowest car in it is you or within
+#              YELLOW_NEAR_DIST metres ahead (test of the in-car 100-200 m rule)
+YELLOW_MODE = "sector"
+YELLOW_NEAR_DIST = 200     # metres ahead of you for "near" mode
 YELLOW_LOOKAHEAD = 1000    # metres ahead of you that matter ("ahead" mode)
 SLOW_SPEED = 10.0          # m/s: a car slower than this in a yellow sector is the cause
 # Yellow and blue at the same time: split the display in two (--split)
@@ -146,8 +150,40 @@ def car_speed(car):
     return None
 
 
+def incident_in_sector(info, player, vehicles, sector):
+    """Slowest car in a sector (you included): (car, metres ahead of you), or None.
+    Estimates where the incident is; the game does not publish that position."""
+    track_len = info.get("mLapDist")
+    player_dist = player.get("mLapDist")
+    if not isinstance(player_dist, (int, float)):
+        return None
+    best = None
+    for car in vehicles:
+        if SECTOR_NUMBER.get(car.get("mSector")) != sector:
+            continue
+        if car.get("mInPits") is True or car.get("mInGarageStall") is True:
+            continue
+        speed = car_speed(car)
+        if speed is None or speed >= SLOW_SPEED or not isinstance(car.get("mLapDist"), (int, float)):
+            continue
+        if best is None or speed < best[1]:
+            best = (car, speed)
+    if best is None:
+        return None
+    car = best[0]
+    if car is player or car.get("mIsPlayer") is True:
+        return car, 0.0
+    ahead = car["mLapDist"] - player_dist
+    if isinstance(track_len, (int, float)) and track_len > 0:
+        ahead %= track_len
+    return car, ahead
+
+
 def yellow_for_player(info, player, vehicles):
     """Returns a short description of the yellow that applies to you, or None."""
+    # mIndividualPhase 10 = your car is under yellow (per-car signal, as in the lmu-pitwall repo)
+    if player.get("mIndividualPhase") == 10:
+        return "player under yellow (phase 10)"
     if player.get("mUnderYellow") is True:
         return "player under yellow"
     sector = SECTOR_NUMBER.get(player.get("mSector"))
@@ -155,6 +191,14 @@ def yellow_for_player(info, player, vehicles):
         return None
     yellow_sectors = {s for s in (1, 2, 3) if sector_flag(info, s) in YELLOW_SECTOR_VALUES}
     if not yellow_sectors:
+        return None
+
+    if YELLOW_MODE == "near":
+        if sector not in yellow_sectors:
+            return None
+        pos = incident_in_sector(info, player, vehicles, sector)
+        if pos and pos[1] <= YELLOW_NEAR_DIST:
+            return f"incident {pos[1]:.0f} m ahead (sector {sector})"
         return None
 
     if YELLOW_MODE == "sector":
@@ -210,7 +254,7 @@ class StartTracker:
         elif indiv == 5 and self.formation:
             self.formation = False
             self.start_green = is_race
-        elif indiv is not None and indiv not in (5, 9):
+        elif indiv is not None and indiv not in (5, 9, 10):  # 10 = under yellow, not a formation change
             self.formation = False
         if self.start_green and (sector != 1 or indiv != 5):
             self.start_green = False
@@ -267,6 +311,13 @@ def decide(info, player, vehicles=()):
     })
 
     flags = []
+    # Log where the slowest car in your yellow sector is, in every mode, to test the 'near' rule
+    if sector and sector_flag(info, sector) in YELLOW_SECTOR_VALUES:
+        pos = incident_in_sector(info, player, vehicles, sector)
+        if pos:
+            car, ahead = pos
+            details["incident_ahead_m"] = round(ahead / 10) * 10  # 10 m steps, fewer log lines
+            details["incident_car"] = "you" if car is player else car.get("mDriverName")
     if phase not in PHASE_OVER:
         cause = yellow_for_player(info, player, vehicles)
         if cause:
@@ -425,7 +476,7 @@ def main():
                         help="file for raw flag values while bridging ('' to disable)")
     parser.add_argument("--blue-blink", action="store_true", help="flash the blue flag instead of solid")
     parser.add_argument("--split", action="store_true", help="show yellow and blue at once on a split display")
-    parser.add_argument("--yellow-mode", choices=("ahead", "sector"), help="which yellows to show")
+    parser.add_argument("--yellow-mode", choices=("sector", "near", "ahead"), help="which yellows to show")
     args = parser.parse_args()
     global BLUE_BLINK, SPLIT_FLAGS, YELLOW_MODE
     BLUE_BLINK = BLUE_BLINK or args.blue_blink
