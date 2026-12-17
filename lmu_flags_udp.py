@@ -47,7 +47,7 @@ YELLOW_LOOKAHEAD = 1000    # metres ahead of you that matter ("ahead" mode)
 SLOW_SPEED = 10.0          # m/s: a car slower than this in a yellow sector is the cause
 # Yellow and blue at the same time: split the display in two (--split)
 # instead of showing only the yellow
-SPLIT_FLAGS = False
+SPLIT_FLAGS = True
 # Chequered flag: shown once the session is over and you are this close
 # to the line, and for CHEQ_SHOW_AFTER seconds after you cross it
 CHEQ_APPROACH_DIST = 300   # metres before the line
